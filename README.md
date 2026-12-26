@@ -40,7 +40,7 @@ On first run it automatically downloads and builds the [ps4-payload-dev/sdk](htt
 One-time SDK setup:
 
 ```console
-sudo apt install -y bash clang lld make git xxd
+sudo apt install -y bash clang lld make git xxd xz-utils
 git clone https://github.com/ps4-payload-dev/sdk
 make -C sdk DESTDIR=$HOME/ps4-payload-sdk clean install
 ```

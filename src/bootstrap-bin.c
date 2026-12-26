@@ -7,9 +7,15 @@
 ** This tiny loader is embedded at the start of a raw .bin payload.  It maps
 ** an RWX region, copies the embedded db-rebuilder ELF image into it, applies
 ** R_X86_64_RELATIVE relocations, and jumps to the ELF entry point.
+**
+** The embedded ELF is stored LZMA-compressed (see the Makefile) and is
+** unpacked into an anonymous mapping before it is used.
 */
 
+/* Generated: db_rebuilder_elf_lzma[], db_rebuilder_elf_lzma_len and
+   DB_REBUILDER_ELF_SIZE (uncompressed size). */
 #include "db_rebuilder_elf.c"
+#include "lzma_dec.h"
 
 #define MAP_PRIVATE 0x0002
 #define MAP_ANONYMOUS 0x1000
@@ -121,6 +127,48 @@ mmap(void *addr, unsigned long len, int prot, int flags, int fd,
 static inline int
 munmap(void *addr, unsigned long len) {
   return (int)__syscall(73, addr, len);
+}
+
+/*
+** Unpack the embedded ELF into a fresh RW mapping of
+** ROUND_PG(DB_REBUILDER_ELF_SIZE) bytes.  Returns 0 on failure.
+*/
+static unsigned char *
+payload_unpack(void) {
+  unsigned long probs_size = ROUND_PG(LZMA_PROBS_BYTES);
+  unsigned long elf_size = ROUND_PG(DB_REBUILDER_ELF_SIZE);
+  unsigned char *elf;
+  void *probs;
+  int err;
+
+  elf = mmap(0, elf_size, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (elf == MAP_FAILED) {
+    return 0;
+  }
+
+  probs = mmap(0, probs_size, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (probs == MAP_FAILED) {
+    munmap(elf, elf_size);
+    return 0;
+  }
+
+  err = lzma_decode(db_rebuilder_elf_lzma, db_rebuilder_elf_lzma_len,
+                    elf, DB_REBUILDER_ELF_SIZE, (lzma_prob *)probs);
+  munmap(probs, probs_size);
+
+  if (err) {
+    munmap(elf, elf_size);
+    return 0;
+  }
+
+  return elf;
+}
+
+static void
+payload_free(unsigned char *elf) {
+  munmap(elf, ROUND_PG(DB_REBUILDER_ELF_SIZE));
 }
 
 static void
@@ -256,18 +304,27 @@ send_notification(const char *message) {
 int
 main(void) {
   const char *dst = "/data/payloads/db-rebuilder-" PAYLOAD_VERSION ".elf";
+  unsigned char *elf;
   int fd;
+
+  if (!(elf = payload_unpack())) {
+    send_notification("DB-Rebuilder " PAYLOAD_VERSION
+                      ": failed to unpack the payload.");
+    return 1;
+  }
 
   sys_mkdir("/data/payloads", 0777);
 
   fd = sys_open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0777);
   if (fd < 0) {
+    payload_free(elf);
     return 1;
   }
 
-  if (sys_write(fd, db_rebuilder_elf, db_rebuilder_elf_len)
-      != (long)db_rebuilder_elf_len) {
+  if (sys_write(fd, elf, DB_REBUILDER_ELF_SIZE)
+      != (long)DB_REBUILDER_ELF_SIZE) {
     sys_close(fd);
+    payload_free(elf);
     return 1;
   }
 
@@ -277,16 +334,61 @@ main(void) {
   send_notification("DB-Rebuilder " PAYLOAD_VERSION
                     " Payload installed to /data/payloads/.");
 
-  payload_exec(db_rebuilder_elf);
+  payload_exec(elf);
+  payload_free(elf);
   return 0;
 }
 
-#else /* BUILD_INSTALLER */
+#elif defined(BUILD_ELF_LOADER)
+
+/*
+** Small ELF wrapper around the compressed payload.  elfldr starts an ELF in
+** a fresh process with no return address, so we must not simply return
+** from _start there.  Mirror the SDK crt: if "_exit" resolves in handle
+** 0x2001 we run inside a hijacked process and returning is right,
+** otherwise terminate the process ourselves.
+*/
+static int
+payload_terminate(int status) {
+  unsigned long addr = 0;
+
+  if (!__syscall(591, 0x2001, "_exit", &addr)) {
+    return status;
+  }
+
+  __syscall(1, status);
+  __builtin_trap();
+  return status;
+}
 
 int
 _start(void) {
-  payload_exec(db_rebuilder_elf);
+  unsigned char *elf;
+
+  if (!(elf = payload_unpack())) {
+    return payload_terminate(1);
+  }
+
+  payload_exec(elf);
+  payload_free(elf);
+  return payload_terminate(0);
+}
+
+#else /* raw .bin */
+
+/*
+** Must be the first code in the raw .bin: it lives in its own section,
+** which bin_x86_64.x places at the very start of the image.
+*/
+__attribute__((section(".text._start"))) int
+_start(void) {
+  unsigned char *elf;
+
+  if ((elf = payload_unpack())) {
+    payload_exec(elf);
+    payload_free(elf);
+  }
   return 0;
 }
 
-#endif /* BUILD_INSTALLER */
+#endif /* BUILD_INSTALLER / BUILD_ELF_LOADER / raw .bin */
