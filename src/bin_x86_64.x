@@ -24,6 +24,7 @@ PHDRS {
 SECTIONS {
 	 _start = .;
 	 .text : {
+	    KEEP(*(.text._start))
 	    *(.text .text.*)
 	    *(.rodata .rodata.*)
 	    *(.data .data.*)
